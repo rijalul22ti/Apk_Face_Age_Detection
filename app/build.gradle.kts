@@ -4,12 +4,7 @@ plugins {
 
 android {
     namespace = "com.example.agedetection"
-    compileSdk {
-        version = release(36) {
-            minorApiLevel = 1
-        }
-    }
-    experimentalProperties["android.experimental.manifest.allow-namespace-sharing"] = "true"
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.example.agedetection"
@@ -54,7 +49,17 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // MediaPipe Face Detection
-//    implementation("com.google.mediapipe:tasks-vision:0.10.20")
-    implementation("org.tensorflow:tensorflow-lite-api:2.13.0")
-    implementation("org.tensorflow:tensorflow-lite-support-api:0.4.4")
+    implementation("com.google.mediapipe:tasks-vision:0.10.14") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert-api")
+        exclude(group = "com.google.ai.edge.litert", module = "litert-support-api")
+    }
+    implementation("org.tensorflow:tensorflow-lite:2.17.0") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert-api")
+    }
+    implementation("org.tensorflow:tensorflow-lite-support:0.5.0") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert-support-api")
+    }
+
+    implementation(files("libs/litert-api-1.0.1-patched.aar"))
+    implementation(files("libs/litert-support-api-1.0.1-patched.aar"))
 }

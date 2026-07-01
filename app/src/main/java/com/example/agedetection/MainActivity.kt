@@ -4,11 +4,12 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-import android.widget.Button
 import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,6 +20,11 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.facedetector.FaceDetector
+import com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -28,6 +34,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewFinder: PreviewView
     private lateinit var cameraExecutor: ExecutorService
     private var imageCapture: ImageCapture? = null
+    private var faceDetector: FaceDetector? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var faceDetectedSince: Long = 0L
+    private var isCapturing = false
+    private val AUTO_CAPTURE_DELAY_MS = 1000L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,20 +55,49 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // Setup tombol back
         findViewById<ImageView>(R.id.btnBack)?.setOnClickListener {
             finish()
         }
 
-        // Setup tombol tangkap manual (Sesuaikan ID btnCapture dengan XML Anda)
-        findViewById<Button>(R.id.btnCapture)?.setOnClickListener {
-            takePhotoManual()
-        }
+        setupFaceDetector()
 
         if (allPermissionsGranted()) {
             startCamera()
         } else {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun setupFaceDetector() {
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath("face_detector.tflite")
+            .build()
+
+        val options = FaceDetector.FaceDetectorOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setMinDetectionConfidence(0.5f)
+            .setResultListener(::onFaceDetectorResult)
+            .setErrorListener { e -> Log.e("FaceDetector", "Error: ${e.message}") }
+            .build()
+
+        faceDetector = FaceDetector.createFromOptions(this, options)
+    }
+
+    private fun onFaceDetectorResult(result: FaceDetectorResult, input: com.google.mediapipe.framework.image.MPImage) {
+        val faceFound = result.detections().isNotEmpty()
+
+        runOnUiThread {
+            if (faceFound && !isCapturing) {
+                if (faceDetectedSince == 0L) {
+                    faceDetectedSince = System.currentTimeMillis()
+                } else if (System.currentTimeMillis() - faceDetectedSince >= AUTO_CAPTURE_DELAY_MS) {
+                    isCapturing = true
+                    takePhotoManual()
+                }
+            } else if (!faceFound) {
+                faceDetectedSince = 0L
+            }
         }
     }
 
@@ -66,24 +107,29 @@ class MainActivity : AppCompatActivity() {
         cameraProviderFuture.addListener({
             val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
 
-            // 1. Preview UseCase
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(viewFinder.surfaceProvider)
             }
 
-            // 2. ImageCapture UseCase (Menggantikan ImageAnalysis MediaPipe)
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
 
-            // Gunakan kamera depan
+            val imageAnalyzer = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also {
+                    it.setAnalyzer(cameraExecutor) { imageProxy ->
+                        detectFace(imageProxy)
+                    }
+                }
+
             val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
 
             try {
                 cameraProvider.unbindAll()
-                // Bind preview dan imageCapture ke lifecycle activity
                 cameraProvider.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture
+                    this, cameraSelector, preview, imageCapture, imageAnalyzer
                 )
             } catch (xc: Exception) {
                 Log.e("CameraX", "Gagal memuat kamera", xc)
@@ -92,41 +138,61 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun detectFace(imageProxy: ImageProxy) {
+        if (isCapturing) {
+            imageProxy.close()
+            return
+        }
+        try {
+            val bitmap = imageProxy.toBitmap()
+            val rotatedBitmap = rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees.toFloat())
+            val mpImage = BitmapImageBuilder(rotatedBitmap).build()
+            faceDetector?.detectAsync(mpImage, imageProxy.imageInfo.timestamp)
+        } catch (e: Exception) {
+            Log.e("FaceDetector", "Error deteksi wajah", e)
+        } finally {
+            imageProxy.close()
+        }
+    }
+
+    private fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap {
+        if (degrees == 0f) return source
+        val matrix = android.graphics.Matrix()
+        matrix.postRotate(degrees)
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
     private fun takePhotoManual() {
         val imageCapture = imageCapture ?: return
 
-        // Tangkap gambar ke dalam memori (In-Memory Buffer)
         imageCapture.takePicture(
             cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     try {
                         val rotationDegrees = image.imageInfo.rotationDegrees
+                        val rawBitmap = image.toBitmap()
 
-                        // Konversi ImageProxy ke Bitmap Android standard
-                        val rawBitmap = imageToBitmap(image)
+                        val correctedBitmap = rotateAndMirrorBitmap(rawBitmap, rotationDegrees)
 
-                        if (rawBitmap != null) {
-                            // Perbaiki rotasi dan mirror karena menggunakan kamera depan
-                            val correctedBitmap = rotateAndMirrorBitmap(rawBitmap, rotationDegrees)
+                        // Simpan ke file cache, bukan kirim byte array langsung
+                        val file = java.io.File(cacheDir, "captured_face.jpg")
+                        java.io.FileOutputStream(file).use { out ->
+                            correctedBitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        }
 
-                            // Kompresi bitmap menjadi byte array (JPEG)
-                            val stream = ByteArrayOutputStream()
-                            correctedBitmap.compress(Bitmap.CompressFormat.JPEG, 85, stream)
-                            val byteArray = stream.toByteArray()
-
-                            // Kirim ke ResultActivity
+                        runOnUiThread {
                             val intent = Intent(this@MainActivity, ResultActivity::class.java).apply {
-                                putExtra("EXTRA_IMAGE_BYTES", byteArray)
+                                putExtra("EXTRA_IMAGE_PATH", file.absolutePath)
                             }
                             startActivity(intent)
                             finish()
-                        } else {
-                            showToastOnMainThread("Gagal memproses gambar")
                         }
                     } catch (e: Exception) {
                         Log.e("CameraX", "Error pemrosesan foto", e)
                         showToastOnMainThread("Terjadi kesalahan saat memproses foto")
+                        isCapturing = false
+                        faceDetectedSince = 0L
                     } finally {
                         image.close()
                     }
@@ -134,24 +200,17 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onError(exception: ImageCaptureException) {
                     Log.e("CameraX", "Gagal mengambil foto: ${exception.message}", exception)
-                    showToastOnMainThread("Gagal mengambil foto manual")
+                    showToastOnMainThread("Gagal mengambil foto otomatis")
+                    isCapturing = false
+                    faceDetectedSince = 0L
                 }
             }
         )
     }
 
-    private fun imageToBitmap(image: ImageProxy): Bitmap? {
-        val planeProxy = image.planes[0]
-        val buffer = planeProxy.buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-    }
-
     private fun rotateAndMirrorBitmap(source: Bitmap, rotationDegrees: Int): Bitmap {
         val matrix = android.graphics.Matrix()
         matrix.postRotate(rotationDegrees.toFloat())
-        // Mirroring horizontal khusus untuk kamera depan agar hasil natural
         matrix.postScale(-1f, 1f, source.width / 2f, source.height / 2f)
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
@@ -179,5 +238,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
+        faceDetector?.close()
     }
 }
